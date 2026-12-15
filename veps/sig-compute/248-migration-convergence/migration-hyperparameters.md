@@ -2,7 +2,7 @@
 
 This document argues for **reasonable starting defaults** for the knobs used by [VEP 248: Live Migration Stability & Convergence](./vep.md) (iteration-aligned stall detection, local-minimum switch-over, and related behavior). Values here are intended for the **alpha** phase; beta should revisit tuning using data from experimental clusters as described in the VEP.
 
-**API promotion:** **`maxDowntimeMs`** is a permanent top-level `migrationConfiguration` / `MigrationPolicy` field (shipping in alpha). **`stallProgressTimeout`** is intended to become permanent at GA by repurposing `progressTimeout` (stall detection uses `experimental.stallDetector.stallProgressTimeout` during alpha/beta — see parent VEP). Other knobs may be promoted based on operational experience; today only **`switchoverTimeout`** is worth considering besides those two. The rest stay under `spec.experimental` until removed at GA.
+**API promotion:** **`maxDowntimeMs`** is a permanent top-level `migrationConfiguration` / `MigrationPolicy` field (shipping in alpha). **`stallProgressTimeout`** is intended to become permanent at GA by repurposing `progressTimeout` (stall detection uses `experimental.stallDetector.stallProgressTimeout` during alpha/beta — see parent VEP). The remaining experimental knobs stay under `spec.experimental` until removed at GA.
 
 ---
 
@@ -12,13 +12,10 @@ This document argues for **reasonable starting defaults** for the knobs used by 
 |------|----------|---------------------------------------------------------------------------------------|------------------|--------------|
 | `progressTimeout` | Yes | `migrationConfiguration` (GA: exposed in `MigrationPolicy` as well)                   | **150s** | Legacy path: abort when remaining bytes did not decrease; at GA repurposed as `stallProgressTimeout` (**custom values overridden**) |
 | `stallProgressTimeout` | No | `MigrationPolicy.spec.experimental.stallDetector` (GA: repurposed `progressTimeout`)  | **40s** | Sliding window for stall detection and local-minimum selection |
-| `switchoverTimeout` | No | `MigrationPolicy.spec.experimental.stallDetector` (GA: promotion under consideration) | **60s** | Budget after switchover is triggered |
-| `completionTimeoutPerGiB` | Yes | `migrationConfiguration` / `MigrationPolicy`                                          | **150 s/GiB** (unchanged) | Hard migration budget; stall detection usually ends jobs earlier |
-| `maxDowntimeMs` | No (added by this VEP) | `migrationConfiguration` / `MigrationPolicy` (permanent)                              | **900 ms** | After stall, max acceptable final pause for pre-copy-only paths without post-copy / workload disruption |
-| `stallMargin` | No | `MigrationPolicy.spec.experimental.stallDetector`                                     | **4** (integer %; applied as `/100`) | Relative band around best remaining bytes for stall and switch-over |
-| `ewmaAlpha` | No | `MigrationPolicy.spec.experimental.stallDetector`                                     | **0.4** | EWMA weight on each bandwidth sample vs history |
-| `precopyPossibleFactor` | No | `MigrationPolicy.spec.experimental.stallDetector`                                     | **1.5** | Pre-copy-only: abort if implied downtime > `maxDowntimeMs ×` this factor |
-| `searchLocalMinima` | No | `MigrationPolicy.spec.experimental.stallDetector`                                     | **true** | If **false**, switch-over as soon as stall is detected (no local-minimum wait) |
+| `completionTimeoutPerGiB` | Yes | `migrationConfiguration` / `MigrationPolicy`                                          | **150 s/GiB** (unchanged) | Sets the base migration budget, including time to switch over |
+| `maxDowntimeMs` | No (added by this VEP) | `migrationConfiguration` / `MigrationPolicy` (permanent)                              | **900 ms** | Caps the initial and stall-triggered downtime targets |
+| `stallMargin` | No | `MigrationPolicy.spec.experimental.stallDetector`                                     | **4** (integer %; applied as `/100`) | Relative margin for remaining bytes (stall) and estimated downtime (switch-over) |
+| `searchLocalMinima` | No | `MigrationPolicy.spec.experimental.stallDetector`                                     | **true** | If **false**, skip the local-minimum check for post-copy and leave the downtime target unchanged after stall |
 | `completionTimeoutFactor` | No | `MigrationPolicy.spec.experimental.stallDetector`                                     | **2.0** | Scales completion-deadline budget checks |
 
 ---
@@ -27,7 +24,7 @@ This document argues for **reasonable starting defaults** for the knobs used by 
 
 ### `completionTimeoutPerGiB`
 
-Empirically, the default value of `completionTimeoutPerGiB` (150s) is often seen as too large. Analytically analyzing completion times, we found that with a `completionTimeoutPerGiB` of 150s, pre-copy only can converge as long as dirty rates are at least ~55 mbps lower. While likely still conservative, with the implementation of this VEP, we recommend leaving it as is since stall detection will abort most migrations far earlier.
+Empirically, the default value of `completionTimeoutPerGiB` (150s) is often seen as too large. Analytically analyzing completion times, we found that with a `completionTimeoutPerGiB` of 150s, pre-copy only can converge as long as dirty rates are at least ~55 mbps lower. While likely still conservative, we recommend leaving it as is since stall detection can trigger switchover earlier.
 
 See https://docs.google.com/spreadsheets/d/1V-FcX6gO4mNx5fBTgnBq-UnkXAn2y4pTjuYtgDZ1cCc/edit?gid=0#gid=0 (Migration Time Calculator) to see how various parameters impact migration time. Controlling precise dirty rates and bandwidth experimentally is difficult, so this analysis and evaluation of a "good" value of max completion time is based on analytical reasoning and a mathematical model of pre-copy as a geometric series.
 
@@ -41,7 +38,7 @@ A sane default for this value has the following requirements:
 We suggest a default value of **40s** for **`stallProgressTimeout`**. This value is large enough that dips in "remaining bytes" caused by short, temporary fluctuations in bandwidth and dirty rate are ignored, avoiding false triggers of the stall detector.
 
 UX research often cites **~10s** before users treat a UI as hung; Kubernetes’ default probe period is **10s**; many app timeouts cluster near **30s** (SSH, browsers); Windows gives up a TCP handshake after **~21s** without reply (Linux is more lenient). We infer operators care most about keeping **final** downtime **well under ~15s**; beyond that, marginal gains from finer tuning usually do not justify much longer stall-detection delay.
-At **40s** we still expect several sample iterations. Assuming each sample iteration draws remaining bytes from a stationary(ish) distribution, the odds of acting near a favorable remaining-byte level remain acceptable.
+At **40s** we still expect several sample iterations, giving the monitor a chance to act near a favorable estimated downtime.
 
 At **GA**, the top-level `progressTimeout` field is repurposed to carry this semantics and **pre-existing custom values are overridden** (see parent VEP).
 
@@ -49,17 +46,11 @@ At **GA**, the top-level `progressTimeout` field is repurposed to carry this sem
 
 The existing **`progressTimeout`** field (default **150s**) lives on the KubeVirt CR `migrationConfiguration` today. It retains its legacy meaning during alpha: abort when remaining bytes do not decrease for that many seconds. Stall detection does **not** read this field; it uses `experimental.stallDetector.stallProgressTimeout` instead. It is **not** on `MigrationPolicy` in alpha; it is expected to be added when fields are merged/repurposed toward GA (see parent VEP).
 
-### `switchoverTimeout`
-
-After triggering soft or hard stop-and-copy, the migration must finish within `switchoverTimeout` seconds or abort. This is separate from `stallProgressTimeout` — the old approach of reusing `elapsedTime + progressTimeout` for switchover was problematic because `progressTimeout` serves a different role (legacy progress / stall window).
-
-**60s** is a reasonable default: long enough for QEMU to complete stop-and-copy at an elevated target downtime, short enough not to burn the full completion budget if switchover stalls.
-
 ### `maxDowntimeMs`
 
 In practice, many operators treat **about one second** of guest-visible pause as the upper end of what still feels like a “live” migration: longer pauses start to look like a short outage rather than a seamless handoff.
 
-QEMU’s **target downtime** and the **downtime implied** from `remainingBytes` and bandwidth are both dominated by how long it should take to **push the last bytes over the network**. They do not fully reflect everything that happens during the final stop-and-copy window: synchronizing state, tearing down the source device model, resuming on the destination, and other fixed costs. Measured wall-clock pause therefore often **lands above** what a back-of-the-envelope network-only estimate suggests.
+QEMU’s **estimated downtime** is dominated by how long it should take to **push the last bytes over the network**. It does not fully reflect everything that happens during the final stop-and-copy window: synchronizing state, tearing down the source device model, resuming on the destination, and other fixed costs. Measured wall-clock pause can therefore exceed the estimate.
 
 **900 ms** is chosen as a **conservative** default where the actual downtime still should typically land below ~1s thus satisfying the “still live” bar while leaving headroom for overhead. Clusters that can tolerate more disruption should raise `maxDowntimeMs` explicitly (subject to CR validation and QEMU limits; see the parent VEP).
 
@@ -67,7 +58,7 @@ QEMU’s **target downtime** and the **downtime implied** from `remainingBytes` 
 
 The value of the stall margin percentage balances a trade-off between migration time and downtime. A small margin is stricter about finding a near-optimal switch-over point resulting in slightly better downtimes at the cost of total migration time. The API stores an **integer percentage** (default **4**, meaning 4%), applied as `stallMargin/100`. We propose **4** as a good balance of trade-offs.
 
-For reference, the tables below show how a different margin percentage translates to remaining bytes and downtime thresholds. We used a 500Mbps network as the reference network because we assume most end users will have at least 1Gbps. Then, since by default, we allow two concurrent migrations, choosing 500Mbps as the reference for available bandwidth is reasonable.
+The monitor applies the margin separately to remaining bytes for stall detection and QEMU's estimated downtime for switch-over. The downtime threshold also becomes QEMU's target when post-copy is not selected, capped at `maxDowntimeMs`. For reference, the tables below illustrate the effect of the margin at a fixed 500Mbps. We assume most end users will have at least 1Gbps and allow two concurrent migrations by default.
 
 **2%:**
 
@@ -189,23 +180,9 @@ For reference, the tables below show how a different margin percentage translate
 | 1.88 GB  | 30,000 ms  | 2.18 GB  | 34,800 ms  | 4,800 ms |
 | 3.75 GB  | 60,000 ms  | 4.35 GB  | 69,600 ms  | 9,600 ms |
 
-### `ewmaAlpha`
-
-Migration bandwidth as reported by libvirt is effectively a **short snapshot** and jitters iteration to iteration. The monitor smooths it with an exponentially weighted moving average (EWMA): each new sample updates the estimate with weight **`ewmaAlpha`** on the fresh reading and **(1 − `ewmaAlpha`)** on the previous estimate.
-
-The trade-off is standard for EWMAs: a **larger** `ewmaAlpha` **follows new samples faster** (good when bandwidth really changes) but **lets short spikes move the estimate**; a **smaller** `ewmaAlpha` **smooths spikes** but **lags** real sustained speedups or slowdowns. We want something that **reacts quickly enough** to genuine path changes yet **still damps** the brief excursions libvirt’s snapshot tends to produce.
-
-**0.4** felt like a fair compromise in that tension—not so aggressive that single outliers dominate `impliedDowntime`, not so conservative that recovery from a real drop is unusably slow. There is no closed-form proof that 0.4 is optimal; beta telemetry should revisit it alongside real traces.
-
-### `precopyPossibleFactor`
-
-In **pre-copy-only** mode with no post-copy and no workload disruption, if implied downtime is only slightly above `maxDowntimeMs`, the algorithm may **keep trying** in hope a later iteration improves; if it is **far** above, the migration is treated as **hopeless** and aborted immediately. `precopyPossibleFactor` is the multiplier on `maxDowntimeMs` that defines that “hopeless” line (`maxDowntimeMs × precopyPossibleFactor`).
-
-There is **no strong empirical argument** for a particular value here yet—**1.5×** is an **engineering default** that sounded reasonable: far enough from `maxDowntimeMs` to avoid aborting borderline cases, tight enough not to burn the full completion budget on migrations that are unlikely to become acceptable. Treat it as **placeholder tuning** until cluster data exists.
-
 ### `searchLocalMinima`
 
-The `searchLocalMinima` flag controls whether the stall detector waits for a local minimum in remaining bytes before triggering a switch-over. When set to **false**, the migration will switch-over immediately upon detecting a stall.
+The `searchLocalMinima` flag controls whether the stall detector looks for a local minimum in QEMU's estimated downtime. When set to **false**, the monitor can start post-copy as soon as it detects a stall if the policy and budget allow it. It has no local minimum to use for a stall-triggered target update.
 
 A default of **true** is chosen because waiting for a local minimum generally results in a smaller final downtime. While an immediate switch-over might reduce the total migration time, the secondary goal of the stall detector is to optimize the switch-over point to minimize workload disruption.
 
@@ -213,8 +190,6 @@ A default of **true** is chosen because waiting for a local minimum generally re
 
 `completionTimeoutFactor` is a scaling factor used in the following budget formula:
 
-`impliedDowntime <= (maxCompletionTime × completionTimeoutFactor) - elapsedTime`
+`estimatedDowntimeMs <= (floor(completionDeadlineSeconds × completionTimeoutFactor) - elapsedSeconds) × 1000`
 
-See **Design §Switch-over Budget Check** in the parent VEP. This factor is the remaining-budget cutoff: start a switch-over to post-copy / stop-and-copy only if implied downtime still fits; otherwise abort.
-
-KubeVirt today hard-codes a ×2 second phase after the 1× force-converge. Default **2.0** matches that abort semantics.
+See **Design §Switch-over Budget Check** in the parent VEP. The factor also scales the current completion deadline when the timeout fallback successfully sets QEMU's maximum target downtime. The default **2.0** doubles that deadline.
